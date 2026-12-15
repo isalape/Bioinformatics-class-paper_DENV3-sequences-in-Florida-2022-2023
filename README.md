@@ -7,7 +7,7 @@ This repository contains the R Markdown code used to generate the figures and ta
 
 Data: DENV-3 sequences from NCBI BioProject PRJNA951702 (Yale University, "Yale dengue virus genomic epidemiology").
 
-What the code does: downloads the sequences (rentrez), filters genotype III, checks alignment quality, selects the substitution model (phangorn modelTest, TIM2+G(4)), builds maximum likelihood trees rooted on DENV-2 (phangorn, ape), and draws the figures.
+What the code does: downloads the DENV-3 sequences (rentrez), filters genotype III, checks alignment quality, selects the substitution model (phangorn modelTest, TIM2+G(4)), builds maximum likelihood trees rooted on DENV-2 (phangorn, ape), and draws the figures.
 
 Alignments were made in Galaxy with MAFFT, outside R. Input files needed: DENV3_reference_NC_001475.fasta and the MAFFT alignments (listed at the top of the .Rmd).
 
