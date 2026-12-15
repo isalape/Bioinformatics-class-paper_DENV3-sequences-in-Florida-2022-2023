@@ -1,0 +1,772 @@
+---
+title: "DENV3-Florida_Github"
+author: "Isa Lape"
+date: "2026-11-22"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+
+```{r}
+library(rentrez)
+library(Biostrings)
+
+bioproject_id <- "PRJNA951702"
+organism_term <- "Dengue virus 3"
+
+# STEP 1: DOWNLOAD ALL GENBANK RECORDS ---------------------------------
+search_term <- paste0(bioproject_id, '[BioProject] AND "', organism_term, '"[Organism]')
+project_search <- entrez_search(db = "nuccore", term = search_term)
+if (project_search$count == 0) {                       # fallback: taxonomy ID
+  search_term <- paste0(bioproject_id, "[BioProject] AND txid11069[Organism:exp]")
+  project_search <- entrez_search(db = "nuccore", term = search_term)
+}
+project_search <- entrez_search(db = "nuccore", term = search_term,
+                                retmax = project_search$count)   # get ALL ids
+project_search$count
+project_ids <- project_search$ids
+
+project_records <- c()
+for (batch_start in seq(1, length(project_ids), by = 50)) {
+  batch_ids     <- project_ids[batch_start:min(batch_start + 49, length(project_ids))]
+  batch_text    <- entrez_fetch(db = "nuccore", id = batch_ids, rettype = "gb", retmode = "text")
+  batch_records <- strsplit(batch_text, "\n//\n")[[1]]
+  project_records <- c(project_records, batch_records[nchar(trimws(batch_records)) > 0])
+  Sys.sleep(1)
+}
+length(project_records)   # CHECK: same as count
+
+```
+
+```{r}
+# STEP 2: INFORMATION TABLE --------------------------------------------
+extract_field <- function(record_text, field_name) {
+  pattern <- paste0('/', field_name, '="([^"]*)"')
+  found   <- regmatches(record_text, regexpr(pattern, record_text))
+  if (length(found) == 0) return(NA_character_)
+  value <- sub(paste0('/', field_name, '="'), "", found)
+  value <- sub('"$', "", value)
+  gsub("\\s+", " ", value)
+}
+extract_accession <- function(record_text) {
+  found <- regmatches(record_text, regexpr("VERSION +[A-Z0-9_.]+", record_text))
+  sub("VERSION +", "", found)
+}
+
+project_origin_table <- data.frame(
+  accession       = sapply(project_records, extract_accession, USE.NAMES = FALSE),
+  collection_date = sapply(project_records, extract_field, field_name = "collection_date", USE.NAMES = FALSE),
+  geo_loc_name    = sapply(project_records, extract_field, field_name = "geo_loc_name", USE.NAMES = FALSE),
+  isolate         = sapply(project_records, extract_field, field_name = "isolate", USE.NAMES = FALSE),
+  genotype_label  = sapply(project_records, extract_field, field_name = "serotype", USE.NAMES = FALSE),
+  note            = sapply(project_records, extract_field, field_name = "note", USE.NAMES = FALSE)
+)
+project_origin_table$collection_year <- substr(project_origin_table$collection_date, 1, 4)
+
+# 2b. LOOK FIRST - adapt the patterns to this project's note wording
+table(project_origin_table$note, useNA = "ifany")
+table(project_origin_table$geo_loc_name, project_origin_table$collection_year)
+# Only if notes look like "traveller from X diagnosed in Y; genotype: Z":
+# project_origin_table$exposure_place <- sub("traveller from (.*) diagnosed in .*", "\\1", project_origin_table$note)
+# project_origin_table$diagnosed_in   <- sub(".*diagnosed in (.*); genotype.*", "\\1", project_origin_table$note)
+
+```
+
+```{r}
+#FILTER STEP: remove unfit sequences
+
+# LOOK FIRST: genotype by year
+table(project_origin_table$genotype_label, project_origin_table$collection_year)
+
+# keep only genotype III (this drops the 2014 genotype I sample)
+DENV3filteredtable <- project_origin_table[project_origin_table$genotype_label %in% "3_III genotype", ]
+nrow(DENV3filteredtable)     # CHECK: should be 122 (123 minus the 2014 sample)
+
+# CHECK: confirm exactly what was removed
+project_origin_table[!(project_origin_table$genotype_label %in% "3_III genotype"),
+                     c("accession", "collection_year", "genotype_label")]
+
+summary(DENV3filteredtable$percent_N)   # for your methods: the range of % N you are keeping
+
+```
+
+```{r}
+#SAVING THE FILES:
+
+DENV3referenceseq <- readDNAStringSet("DENV3_reference_NC_001475.fasta")
+names(DENV3referenceseq) <- sub(" .*", "", names(DENV3referenceseq))
+
+DENV3seqsWithReference <- c(DENV3filteredseqs, DENV3referenceseq)
+length(DENV3seqsWithReference)               # CHECK: 123
+names(DENV3seqsWithReference)[123]           # CHECK: "NC_001475.2"
+
+writeXStringSet(DENV3seqsWithReference, "DENV3filteredseqs_with_reference.fasta")
+```
+
+```{r}
+library(Biostrings)
+
+# 1. reload your saved table and sequences
+project_origin_table <- read.csv("project_origin_table.csv")
+project_sequences    <- readDNAStringSet("project_sequences_all.fasta")
+names(project_sequences) <- sub(" .*", "", names(project_sequences))
+
+# 2. keep genotype III only (drops the 2014 genotype I sample)
+DENV3filteredtable <- project_origin_table[project_origin_table$genotype_label %in% "3_III genotype", ]
+nrow(DENV3filteredtable)                       # CHECK: 122
+
+DENV3filteredseqs <- project_sequences[DENV3filteredtable$accession]
+length(DENV3filteredseqs)                      # CHECK: 122
+writeXStringSet(DENV3filteredseqs, "DENV3filteredseqs.fasta")
+
+# 3. add the reference
+DENV3referenceseq <- readDNAStringSet("DENV3_reference_NC_001475.fasta")
+names(DENV3referenceseq) <- sub(" .*", "", names(DENV3referenceseq))
+
+DENV3seqsWithReference <- c(DENV3filteredseqs, DENV3referenceseq)
+length(DENV3seqsWithReference)                 # CHECK: 123
+names(DENV3seqsWithReference)[123]             # CHECK: "NC_001475.2"
+
+writeXStringSet(DENV3seqsWithReference, "DENV3filteredseqs_with_reference.fasta")
+```
+
+```{r}
+#check alignment quality, but first list files name
+
+list.files(pattern = "MAFFT")
+
+
+
+```
+
+```{r}
+library(ape)
+
+check_alignment_quality <- function(alignment_file, outgroup_name = NULL) {
+  alignment_dnabin  <- read.dna(alignment_file, format = "fasta")
+  alignment_letters <- as.character(alignment_dnabin)
+  is_outgroup_row   <- rownames(alignment_letters) %in% outgroup_name   # none flagged when NULL
+  DENV3_letters     <- alignment_letters[!is_outgroup_row, , drop = FALSE]
+
+  gaps_per_sequence        <- rowSums(DENV3_letters == "-")
+  N_per_sequence           <- rowSums(DENV3_letters == "n")
+  gaps_in_DENV3_per_column <- colSums(DENV3_letters == "-")
+
+  data.frame(
+    file                        = alignment_file,
+    sequences                   = nrow(alignment_letters),
+    columns                     = ncol(alignment_letters),
+    columns_gap_in_all_DENV3    = sum(gaps_in_DENV3_per_column == nrow(DENV3_letters)),
+    columns_with_any_gap        = sum(gaps_in_DENV3_per_column > 0),
+    max_gaps_one_DENV3_sequence = max(gaps_per_sequence),
+    median_percent_N            = round(median(100 * N_per_sequence / ncol(alignment_letters)), 1)
+  )
+}
+
+check_alignment_quality("Galaxy3-MAFFT on DENV3filteredseqs_with_ref.fasta")
+
+check_alignment_quality("Galaxy5_MAFFT on DENV3_with_Reference1.fasta")
+
+
+```
+
+```{r}
+#Saving the tables
+
+alignment_quality_table_DENV3filteredseqs <- check_alignment_quality("Galaxy3-MAFFT on DENV3filteredseqs_with_ref.fasta")
+
+write.csv(alignment_quality_table_DENV3filteredseqs, "alignment_quality_table_DENV3filteredseqs.csv", row.names = FALSE)
+
+# prints the same CSV text in the Console
+write.csv(alignment_quality_table_DENV3filteredseqs, row.names = FALSE)
+```
+
+```{r}
+alignment_quality_table_DENV3filteredseqs <- rbind(
+  alignment_quality_table_DENV3filteredseqs,
+  check_alignment_quality("Galaxy5_MAFFT on DENV3_with_Reference1.fasta") 
+)
+write.csv(alignment_quality_table_DENV3filteredseqs, "alignmentby10_quality_table_DENV3.csv", row.names = FALSE)
+```
+
+```{r}
+#Since I am comparing the 2 alignments, with and without the 10% of Ns, I'll now check if the filtered one (galaxy 5) includes the Genotype I. If prints TRUE, I will need to drop this sequence.
+
+alignment_filteredby10_names <- rownames(read.dna("Galaxy5_MAFFT on DENV3_with_Reference1.fasta", format = "fasta"))
+"OQ821612.1" %in% alignment_filteredby10_names     # should be FALSE
+```
+
+```{r}
+#Dropping the 20214 Genotype I sequence. 
+
+alignment_filteredby10 <- read.dna("Galaxy5_MAFFT on DENV3_with_Reference1.fasta", format = "fasta")
+dim(alignment_filteredby10)                                   # 72 sequences
+
+alignment_filteredby10_genotypeIII <- alignment_filteredby10[rownames(alignment_filteredby10) != "OQ821612.1", ]
+dim(alignment_filteredby10_genotypeIII)                       # CHECK: 71 sequences, 10708 columns
+"OQ821612.1" %in% rownames(alignment_filteredby10_genotypeIII)   # CHECK: FALSE
+
+write.dna(alignment_filteredby10_genotypeIII, "DENV3alignment_MAFFT_filteredby10_genotypeIII.fasta",
+          format = "fasta", nbcol = -1, colsep = "")
+
+```
+
+```{r}
+
+# re-run the quality check on the new file and add it to comparison table
+alignment_quality_table <- rbind(
+  alignment_quality_table_DENV3filteredseqs,
+  check_alignment_quality("DENV3alignment_MAFFT_filteredby10_genotypeIII.fasta")
+)
+write.csv(alignment_quality_table, "alignment_quality_table.csv", row.names = FALSE)
+write.csv(alignment_quality_table, row.names = FALSE)
+```
+
+```{r}
+
+#Loading both alignments for the tree building
+
+library(ape)
+library(phangorn)
+
+alignment_allgenotypeIII <- read.dna("Galaxy3-MAFFT on DENV3filteredseqs_with_ref.fasta", format = "fasta")
+# alignment_filteredby10_genotypeIII is already in your session from before
+
+DENV3phydat_allgenotypeIII <- as.phyDat(alignment_allgenotypeIII)
+DENV3phydat_filteredby10   <- as.phyDat(alignment_filteredby10_genotypeIII)
+
+```
+
+```{r}
+#choosing the model for the matrix substitution
+
+#note, I am running on the 72 seqs to be faster because both were aligned on MAFFT.
+
+DENV3model_test_filteredby10 <- modelTest(DENV3phydat_filteredby10)
+DENV3model_test_filteredby10[order(DENV3model_test_filteredby10$AICc), ][1:5,
+                             c("Model", "df", "logLik", "AICc", "AICcw", "BIC")]
+
+
+```
+
+```{r}
+#TREE model for the 72 seqs
+
+model_family        <- "TIM2"   # EDIT: letters before any "+"
+add_invariant_sites <- FALSE     # EDIT: TRUE if the model has "+I"
+add_gamma           <- TRUE     # EDIT: TRUE if the model has "+G(4)"
+
+fit_ml_tree <- function(phydat_alignment) {
+  rate_categories <- if (add_gamma) 4 else 1              # k goes in pml(), not optim.pml()
+  start_tree      <- nj(dist.ml(phydat_alignment, model = "JC69"))
+  fit_start       <- pml(start_tree, data = phydat_alignment, k = rate_categories)
+  optim.pml(fit_start, model = model_family, optInv = add_invariant_sites,
+            optGamma = add_gamma, optNni = TRUE, control = pml.control(trace = 0))
+}
+
+ml_fit_filteredby10 <- fit_ml_tree(DENV3phydat_filteredby10)
+logLik(ml_fit_filteredby10)
+ml_tree_filteredby10 <- midpoint(ml_fit_filteredby10$tree)
+
+# country of each tip, taken from your table (plus the reference)
+tip_place_lookup <- setNames(project_origin_table$geo_loc_name, project_origin_table$accession)
+tip_place_lookup["NC_001475.2"] <- "Sri Lanka (reference)"
+
+place_colors <- c("Cuba" = "firebrick", "USA: Florida" = "navy", "Jamaica" = "darkgreen",
+                  "Saint Lucia" = "darkorange", "Colombia" = "purple",
+                  "Sri Lanka (reference)" = "black")
+
+draw_tree_with_labels <- function(tree_to_plot, label_threshold = 0.001, tip_text_size = 0.5) {
+  old_graphics_settings <- par(mar = c(7, 1, 1, 1))
+  on.exit(par(old_graphics_settings))
+
+  place_for_this_tree <- tip_place_lookup[tree_to_plot$tip.label]
+  plot(tree_to_plot, tip.color = place_colors[place_for_this_tree],
+       cex = tip_text_size, edge.width = 2, label.offset = 0.0012)
+
+  branch_length_values <- tree_to_plot$edge.length
+  branches_to_label    <- which(branch_length_values >= label_threshold)
+  edgelabels(round(branch_length_values[branches_to_label], 4), edge = branches_to_label,
+             cex = 0.5, frame = "none", adj = c(0.5, -0.4))
+  axisPhylo()
+
+  legend("bottom", inset = c(0, -0.2), xpd = TRUE, horiz = TRUE, bty = "n",
+         legend = names(place_colors), text.col = place_colors, cex = 0.8)
+}
+
+draw_tree_with_labels(ml_tree_filteredby10)
+
+png("tree_filteredby10_genotypeIII.png", width = 2400, height = 2400, res = 250)
+draw_tree_with_labels(ml_tree_filteredby10)
+dev.off()
+
+```
+
+
+```{r}
+# cosmetics improvements
+
+place_colors <- c("Cuba" = "firebrick", "USA: Florida" = "navy", "Jamaica" = "darkgreen",
+                  "Saint Lucia" = "darkorange", "Colombia" = "purple",
+                  "Sri Lanka (reference)" = "deeppink")
+
+draw_tree_with_labels <- function(tree_to_plot, label_threshold = 0.001, tip_text_size = 0.7) {
+  old_tree_margins <- par("mar")
+  on.exit({ par(mar = old_tree_margins); layout(1) })
+
+  layout(matrix(1:2, nrow = 2), heights = c(14, 1))   # top: tree, bottom strip: legend
+
+  par(mar = c(3.5, 1, 1, 1))
+  place_for_this_tree <- tip_place_lookup[tree_to_plot$tip.label]
+  plot(tree_to_plot, tip.color = place_colors[place_for_this_tree],
+       cex = tip_text_size, edge.width = 2, label.offset = 0.0005,
+       align.tip.label = TRUE)
+
+  branch_length_values <- tree_to_plot$edge.length
+  branches_to_label    <- which(branch_length_values >= label_threshold)
+  edgelabels(round(branch_length_values[branches_to_label], 4), edge = branches_to_label,
+             cex = 0.5, frame = "none", adj = c(0.5, -0.4))
+  axisPhylo()
+
+  par(mar = c(0, 0, 0, 0))
+  plot.new()
+  legend("center", horiz = TRUE, bty = "n", fill = place_colors, border = NA,
+         legend = names(place_colors), text.col = place_colors, cex = 1)
+}
+
+png("tree_filteredby10_genotypeIII_3.png", width = 2800, height = 3600, res = 250)
+draw_tree_with_labels(ml_tree_filteredby10)
+dev.off()
+
+```
+```{r}
+sum(ml_tree_filteredby10$edge.length < 0.00005)
+```
+
+
+```{r}
+################################### STARTING on the 123 seq WITH DENV2 AS OUTGROUP
+
+# DENV2 Seq was added on Galaxy
+
+#rechecking sequence quality and loading them into R envinronment
+
+alignment_allgenotypeIII_withDENV2_file <- "Galaxy5_MAFFT_DENV2outgroup_DENV3all123.fasta"
+alignment_filteredby10_withDENV2_file   <- "Galaxy9_MAFFT_DENV3filteredby10_DENV2outgroup.fasta"
+
+alignment_quality_withDENV2 <- rbind(
+  check_alignment_quality(alignment_allgenotypeIII_withDENV2_file, outgroup_name = "NC_001474.2"),
+  check_alignment_quality(alignment_filteredby10_withDENV2_file,   outgroup_name = "NC_001474.2")
+)
+alignment_quality_withDENV2
+write.csv(alignment_quality_withDENV2, "alignment_quality_withDENV2.csv", row.names = FALSE)
+
+# three more checks
+alignment_names_all123 <- rownames(read.dna(alignment_allgenotypeIII_withDENV2_file, format = "fasta"))
+alignment_names_72     <- rownames(read.dna(alignment_filteredby10_withDENV2_file,   format = "fasta"))
+"NC_001474.2" %in% alignment_names_all123      # CHECK: TRUE
+"NC_001474.2" %in% alignment_names_72          # CHECK: TRUE
+"OQ821612.1"  %in% alignment_names_72          # CHECK: FALSE (the 2014 genotype I sample)
+```
+
+```{r}
+#CHECK FASTA FILES
+
+library(Biostrings)
+
+fasta_files <- list.files(pattern = "\\.(fasta|fa|fas)$", ignore.case = TRUE)
+
+fasta_files_summary <- do.call(rbind, lapply(fasta_files, function(fasta_file) {
+  fasta_seqs <- readDNAStringSet(fasta_file)
+  data.frame(
+    file            = fasta_file,
+    sequences       = length(fasta_seqs),
+    shortest_length = min(width(fasta_seqs)),
+    longest_length  = max(width(fasta_seqs)),
+    has_DENV2       = any(grepl("NC_001474", names(fasta_seqs))),
+    has_reference   = any(grepl("NC_001475", names(fasta_seqs))),
+    has_2014_sample = any(grepl("OQ821612", names(fasta_seqs))),
+    last_saved      = format(file.mtime(fasta_file), "%Y-%m-%d %H:%M")
+  )
+}))
+
+fasta_files_summary
+write.csv(fasta_files_summary, "fasta_files_summary.csv", row.names = FALSE)
+write.csv(fasta_files_summary, row.names = FALSE)    # prints the table, so you can paste it here
+```
+
+```{r}
+############ New tree with DENV2 as an OUTGROUP
+
+# ================= 0. PACKAGES AND FILES =================
+library(ape)
+library(phangorn)
+
+project_origin_table <- read.csv("project_origin_table.csv")
+
+alignment_allgenotypeIII_withDENV2_file <- "Galaxy5_MAFFT_DENV2outgroup_DENV3all123.fasta"
+alignment_filteredby10_withDENV2_file   <- "Galaxy9_MAFFT_DENV3filteredby10_DENV2outgroup.fasta"
+
+
+# ================= 1. LOAD + QUALITY CHECK (run this first) =================
+# finds the DENV-2 row by its accession and names it NC_001474.2, whatever Galaxy called it
+read_alignment_with_DENV2 <- function(alignment_file) {
+  alignment_dnabin <- read.dna(alignment_file, format = "fasta")
+  DENV2_row <- grep("001474", rownames(alignment_dnabin))
+  stopifnot(length(DENV2_row) == 1)
+  rownames(alignment_dnabin)[DENV2_row] <- "NC_001474.2"
+  alignment_dnabin
+}
+
+alignment_allgenotypeIII_withDENV2 <- read_alignment_with_DENV2(alignment_allgenotypeIII_withDENV2_file)
+alignment_filteredby10_withDENV2   <- read_alignment_with_DENV2(alignment_filteredby10_withDENV2_file)
+
+check_alignment_quality <- function(alignment_dnabin, alignment_name, outgroup_name = "NC_001474.2") {
+  alignment_letters <- as.character(alignment_dnabin)
+  is_outgroup_row   <- rownames(alignment_letters) %in% outgroup_name
+  DENV3_letters     <- alignment_letters[!is_outgroup_row, , drop = FALSE]
+
+  gaps_per_sequence        <- rowSums(DENV3_letters == "-")
+  N_per_sequence           <- rowSums(DENV3_letters == "n")
+  gaps_in_DENV3_per_column <- colSums(DENV3_letters == "-")
+
+  data.frame(
+    alignment                   = alignment_name,
+    sequences                   = nrow(alignment_letters),
+    columns                     = ncol(alignment_letters),
+    DENV2_present               = any(is_outgroup_row),
+    has_2014_sample             = "OQ821612.1" %in% rownames(alignment_letters),
+    columns_gap_in_all_DENV3    = sum(gaps_in_DENV3_per_column == nrow(DENV3_letters)),
+    columns_with_any_gap        = sum(gaps_in_DENV3_per_column > 0),
+    max_gaps_one_DENV3_sequence = max(gaps_per_sequence),
+    median_percent_N            = round(median(100 * N_per_sequence / ncol(alignment_letters)), 1)
+  )
+}
+
+alignment_quality_withDENV2 <- rbind(
+  check_alignment_quality(alignment_allgenotypeIII_withDENV2, "all123_plus_DENV2"),
+  check_alignment_quality(alignment_filteredby10_withDENV2,   "filteredby10_plus_DENV2")
+)
+alignment_quality_withDENV2
+write.csv(alignment_quality_withDENV2, "alignment_quality_withDENV2.csv", row.names = FALSE)
+# CHECK before going on: sequences 124 and 72 | columns 10708 | DENV2_present TRUE | has_2014_sample FALSE
+
+```
+
+```{r}
+
+# ================= 2. MODEL SETTINGS AND FIT FUNCTIONS =================
+model_family        <- "TIM2"     # TIM2+G(4), chosen with modelTest
+add_invariant_sites <- FALSE
+add_gamma           <- TRUE
+
+fit_ml_tree <- function(phydat_alignment) {
+  rate_categories <- if (add_gamma) 4 else 1              # k goes in pml(), not optim.pml()
+  start_tree      <- nj(dist.ml(phydat_alignment, model = "JC69"))
+  fit_start       <- pml(start_tree, data = phydat_alignment, k = rate_categories)
+  optim.pml(fit_start, model = model_family, optInv = add_invariant_sites,
+            optGamma = add_gamma, optNni = TRUE, control = pml.control(trace = 0))
+}
+
+# fits once, saves the result, and loads it next time instead of refitting
+fit_or_load <- function(phydat_alignment, rds_file) {
+  if (file.exists(rds_file)) return(readRDS(rds_file))
+  ml_fit <- fit_ml_tree(phydat_alignment)
+  saveRDS(ml_fit, rds_file)
+  ml_fit
+}
+
+# root on DENV-2, then remove it so it does not squeeze the tree (same as the chimps)
+root_and_drop_DENV2 <- function(ml_fit) {
+  tree_rooted <- root(ml_fit$tree, outgroup = "NC_001474.2", resolve.root = TRUE)
+  drop.tip(tree_rooted, "NC_001474.2")
+}
+
+
+# ================= 3. FIT AND ROOT THE TREES =================
+# 71-sequence set first (faster)
+ml_fit_filteredby10_withDENV2    <- fit_or_load(as.phyDat(alignment_filteredby10_withDENV2),
+                                                "ml_fit_filteredby10_withDENV2.rds")
+logLik(ml_fit_filteredby10_withDENV2)
+ml_tree_filteredby10_DENV2rooted <- root_and_drop_DENV2(ml_fit_filteredby10_withDENV2)
+length(ml_tree_filteredby10_DENV2rooted$tip.label)       # CHECK: 71
+write.tree(ml_tree_filteredby10_DENV2rooted, "ml_tree_filteredby10_DENV2rooted.nwk")
+
+# 123-sequence set (slow)
+ml_fit_allgenotypeIII_withDENV2    <- fit_or_load(as.phyDat(alignment_allgenotypeIII_withDENV2),
+                                                  "ml_fit_allgenotypeIII_withDENV2.rds")
+logLik(ml_fit_allgenotypeIII_withDENV2)
+ml_tree_allgenotypeIII_DENV2rooted <- root_and_drop_DENV2(ml_fit_allgenotypeIII_withDENV2)
+length(ml_tree_allgenotypeIII_DENV2rooted$tip.label)     # CHECK: 123
+write.tree(ml_tree_allgenotypeIII_DENV2rooted, "ml_tree_allgenotypeIII_DENV2rooted.nwk")
+
+
+# ================= 4. COLORS AND LABELS =================
+tip_place_lookup <- setNames(project_origin_table$geo_loc_name, project_origin_table$accession)
+tip_place_lookup["NC_001475.2"] <- "Sri Lanka (reference)"
+
+place_colors <- c("Cuba" = "firebrick", "USA: Florida" = "navy", "Jamaica" = "darkgreen",
+                  "Saint Lucia" = "darkorange", "Colombia" = "purple",
+                  "Sri Lanka (reference)" = "deeppink")
+
+table(tip_place_lookup[ml_tree_allgenotypeIII_DENV2rooted$tip.label], useNA = "ifany")
+# CHECK: no NA column; USA: Florida = 11
+
+
+# ================= 5. PLOT FUNCTION =================
+draw_tree_with_labels <- function(tree_to_plot, label_threshold = 0.001, tip_text_size = 0.6) {
+  old_tree_margins <- par("mar")
+  on.exit({ par(mar = old_tree_margins); layout(1) })
+
+  layout(matrix(1:2, nrow = 2), heights = c(14, 2))   # top: tree, bottom strip: legend
+
+  par(mar = c(3.5, 1, 1, 1))
+  place_for_this_tree <- tip_place_lookup[tree_to_plot$tip.label]
+  plot(tree_to_plot, tip.color = place_colors[place_for_this_tree],
+       cex = tip_text_size, edge.width = 2, label.offset = 0.0005,
+       align.tip.label = TRUE)
+
+  branch_length_values <- tree_to_plot$edge.length
+  branches_to_label    <- which(branch_length_values >= label_threshold)
+  edgelabels(round(branch_length_values[branches_to_label], 4), edge = branches_to_label,
+             cex = 0.5, frame = "none", adj = c(0.5, -0.4))
+  axisPhylo()
+
+  par(mar = c(0, 0, 0, 0))
+  plot.new()
+  legend("center", ncol = 3, bty = "n", fill = place_colors, border = NA,
+         legend = names(place_colors), text.col = place_colors, cex = 1)
+}
+
+
+# ================= 6. SAVE THE FIGURES =================
+png("tree_filteredby10_DENV2rooted.png", width = 2400, height = 4200, res = 250)
+draw_tree_with_labels(ml_tree_filteredby10_DENV2rooted, tip_text_size = 0.6)
+dev.off()
+
+png("tree_allgenotypeIII_DENV2rooted.png", width = 2400, height = 5200, res = 250)
+draw_tree_with_labels(ml_tree_allgenotypeIII_DENV2rooted, tip_text_size = 0.7)
+dev.off()
+
+
+```
+
+```{r}
+#### WITHOUT DROPPING DENV2
+
+# root on DENV-2 but keep it in the tree
+root_keep_DENV2 <- function(ml_fit) root(ml_fit$tree, outgroup = "NC_001474.2", resolve.root = TRUE)
+
+ml_tree_filteredby10_DENV2rooted_withDENV2   <- root_keep_DENV2(ml_fit_filteredby10_withDENV2)
+ml_tree_allgenotypeIII_DENV2rooted_withDENV2 <- root_keep_DENV2(ml_fit_allgenotypeIII_withDENV2)
+
+length(ml_tree_filteredby10_DENV2rooted_withDENV2$tip.label)     # CHECK: 72
+length(ml_tree_allgenotypeIII_DENV2rooted_withDENV2$tip.label)   # CHECK: 124
+
+# give DENV-2 a label and a visible color
+tip_place_lookup["NC_001474.2"] <- "DENV-2 (outgroup)"
+place_colors <- c(place_colors, "DENV-2 (outgroup)" = "turquoise4")
+
+# save the figures (same plotting function as before)
+png("tree_filteredby10_DENV2rooted_withDENV2.png", width = 2400, height = 4200, res = 250)
+draw_tree_with_labels(ml_tree_filteredby10_DENV2rooted_withDENV2, tip_text_size = 0.6)
+dev.off()
+
+png("tree_allgenotypeIII_DENV2rooted_withDENV2.png", width = 2400, height = 5200, res = 250)
+draw_tree_with_labels(ml_tree_allgenotypeIII_DENV2rooted_withDENV2, tip_text_size = 0.7)
+dev.off()
+
+```
+
+```{r}
+#Checking Alignment quality
+
+# 1. ape's four diagnostic plots, saved to a file (the numbers also print in the Console)
+
+png("alignment_check_allgenotypeIII_withDENV2.png", width = 2400, height = 2400, res = 250)
+checkAlignment(alignment_allgenotypeIII_withDENV2)
+mtext("Number of gaps", side = 2, line = 3)
+dev.off()
+layout(1)
+
+```
+
+```{r}
+alignment_letters <- as.character(alignment_allgenotypeIII_withDENV2)
+alignment_letters_DENV3 <- alignment_letters[rownames(alignment_letters) != "NC_001474.2", ]
+gap_columns <- which(colSums(alignment_letters_DENV3 == "-") > 0)
+range(gap_columns)
+table(cut(gap_columns, breaks = c(0, 300, 10400, 10708)))     # first 300 | middle | last 308 columns
+```
+
+```{r}
+DENV2_letters <- alignment_letters["NC_001474.2", ]
+DENV2_gap_runs <- rle(DENV2_letters == "-")
+table(DENV2_gap_runs$lengths[DENV2_gap_runs$values])     # length of each gap run in the DENV-2 row
+```
+
+```{r}
+# COSMETICS. Adding the Y label missing
+
+png("alignment_gap_lengths_allgenotypeIII_withDENV2.png", width = 1800, height = 1400, res = 250)
+checkAlignment(alignment_allgenotypeIII_withDENV2, what = 2)
+mtext("Number of gaps", side = 2, line = 3)
+dev.off()
+layout(1)
+```
+
+```{r}
+#COSMETICS. Improving the nucleotide alignment plot
+
+png("alignment_image_allgenotypeIII_withDENV2.png", width = 6000, height = 2400, res = 300)
+image(alignment_allgenotypeIII_withDENV2, show.labels = FALSE,
+      xlab = "Alignment position", ylab = "Sequences (124)")
+dev.off()
+
+# zoom on a region (change 1:3000 to look at other parts)
+png("alignment_image_allgenotypeIII_withDENV2_1to3000.png", width = 4000, height = 2400, res = 300)
+image(alignment_allgenotypeIII_withDENV2[, 1:3000], show.labels = FALSE,
+      xlab = "Alignment position", ylab = "Sequences (124)")
+dev.off()
+
+```
+
+
+```{r}
+# PLOT FOR ORIGIN TABLE
+
+library(ggplot2)
+
+project_origin_table <- read.csv("project_origin_table.csv")
+DENV3filteredtable   <- project_origin_table[project_origin_table$genotype_label %in% "3_III genotype", ]
+
+sequences_per_country <- as.data.frame(table(DENV3filteredtable$geo_loc_name))
+names(sequences_per_country) <- c("country", "sequences")
+sequences_per_country$country <- factor(sequences_per_country$country,
+  levels = sequences_per_country$country[order(-sequences_per_country$sequences)])
+
+country_colors <- c("Cuba" = "firebrick", "USA: Florida" = "navy", "Jamaica" = "darkgreen",
+                    "Saint Lucia" = "darkorange", "Colombia" = "purple")
+
+plot_sequences_per_country <- ggplot(sequences_per_country, aes(x = country, y = sequences, fill = country)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = sequences), vjust = -0.4, size = 5) +
+  scale_fill_manual(values = country_colors) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +     # leaves room for the numbers on top
+  labs(x = "Country of origin", y = "Number of sequences") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "none")
+
+plot_sequences_per_country
+ggsave("sequences_per_country.png", plot_sequences_per_country, width = 7, height = 5, dpi = 300)
+```
+```{r}
+# 1. split into older travelers and the 2022-2023 outbreak
+DENV3filteredtable$collection_period <- ifelse(as.integer(DENV3filteredtable$collection_year) >= 2022,
+                                               "2022-2023", "2016-2021")
+
+# 2. counts per country and period (empty combinations removed)
+sequences_per_country_period <- as.data.frame(table(country = DENV3filteredtable$geo_loc_name,
+                                                    collection_period = DENV3filteredtable$collection_period))
+sequences_per_country_period <- sequences_per_country_period[sequences_per_country_period$Freq > 0, ]
+sequences_per_country_period       # CHECK: the counts you will see in the plot
+
+# 3. total per country (for the number on top) and bar order, most sequences first
+sequences_per_country_total <- aggregate(Freq ~ country, data = sequences_per_country_period, FUN = sum)
+country_order <- sequences_per_country_total$country[order(-sequences_per_country_total$Freq)]
+sequences_per_country_total$country  <- factor(sequences_per_country_total$country,  levels = country_order)
+sequences_per_country_period$country <- factor(sequences_per_country_period$country, levels = country_order)
+
+# 4. plot
+plot_sequences_per_country_period <- ggplot(sequences_per_country_period,
+                                            aes(x = country, y = Freq, fill = collection_period)) +
+  geom_col(width = 0.7) +
+  geom_text(data = sequences_per_country_total, aes(x = country, y = Freq, label = Freq),
+            inherit.aes = FALSE, vjust = -0.4, size = 5) +
+  scale_fill_manual(values = c("2016-2021" = "#E69F00", "2022-2023" = "#0072B2"),
+                    name = "Collection period") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(x = "Country of origin", y = "Number of sequences") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "top")
+
+plot_sequences_per_country_period
+ggsave("sequences_per_country_by_period.png", plot_sequences_per_country_period, width = 7, height = 5, dpi = 300)
+```
+```{r}
+library(ape)
+
+png("Figure_Alignment_Quality.png", width = 7, height = 8.5, units = "in", res = 300, pointsize = 9)
+layout(matrix(c(1, 1,
+                2, 3,
+                4, 5), nrow = 3, byrow = TRUE), heights = c(2.6, 2.8, 2.8))
+
+# A: alignment image, no row labels
+par(mar = c(4, 4, 1.5, 1))
+image(alignment_allgenotypeIII_withDENV2, show.labels = FALSE,
+      xlab = "Alignment position", ylab = "Sequences (124)")
+mtext("A", side = 3, adj = 0, line = 0, font = 2, cex = 1.6)
+
+# B: number of observed bases
+par(mar = c(4, 4, 1.5, 1))
+checkAlignment(alignment_allgenotypeIII_withDENV2, what = 4)
+mtext("B", side = 3, adj = 0, line = 0, font = 2, cex = 1.6)
+
+# C: Shannon index
+checkAlignment(alignment_allgenotypeIII_withDENV2, what = 3)
+mtext("C", side = 3, adj = 0, line = 0, font = 2, cex = 1.6)
+
+# D: gap lengths
+checkAlignment(alignment_allgenotypeIII_withDENV2, what = 2)
+mtext("Number of gaps", side = 2, line = 3)
+mtext("D", side = 3, adj = 0, line = 0, font = 2, cex = 1.6)
+
+dev.off()
+```
+```{r}
+# COSMETICS TEST
+
+draw_tree_pretty <- function(tree, png_file, png_height, tip_cex = 0.7, min_branch_label = 0.002) {
+  tree <- ladderize(tree, right = FALSE)
+  tip_places <- tip_place_lookup[tree$tip.label]
+  tip_colors <- place_colors[tip_places]
+  max_depth  <- max(node.depth.edgelength(tree))
+
+  png(png_file, width = 3000, height = png_height, res = 300)
+  layout(matrix(1:2, nrow = 2), heights = c(20, 1.6))
+
+  # panel 1: tree
+  par(mar = c(4.5, 1, 1, 1))
+  plot(tree, cex = tip_cex, tip.color = tip_colors, edge.width = 1.3,
+       label.offset = 0.0005, underscore = TRUE, align.tip.label = TRUE,
+       x.lim = c(0, max_depth * 1.18))
+  axisPhylo(side = 1, backward = FALSE, cex.axis = 0.9)
+  mtext("Substitutions per site (distance from the root)", side = 1, line = 2.8, cex = 0.9)
+  keep <- which(tree$edge.length >= min_branch_label)
+  edgelabels(text = round(tree$edge.length[keep], 4), edge = keep,
+             frame = "none", adj = c(0.5, -0.4), cex = 0.5, col = "gray30")
+
+  # panel 2: legend strip at the bottom
+  par(mar = c(0, 1, 0, 1))
+  plot.new()
+  used <- unique(tip_places)
+  legend("center", legend = used, col = place_colors[used], pch = 15, pt.cex = 1.8,
+         bty = "n", cex = 0.9, ncol = 3, title = "Country of origin")
+  dev.off()
+}
+
+length(ml_tree_allgenotypeIII_DENV2rooted$tip.label)   # should print 123
+
+draw_tree_pretty(ml_tree_allgenotypeIII_DENV2rooted,
+                 "ml_tree_allgenotypeIII_pretty2.png", png_height = 5200, tip_cex = 0.7)
+```
+
